@@ -127,7 +127,9 @@ impl CaptureEngine {
     }
 
     fn record(&mut self, output_path: &str, fps: u32) -> Result<()> {
-        let attrs = unsafe { MFCreateAttributes(3)? };
+                let mut attrs: Option<IMFAttributes> = None;
+        unsafe { MFCreateAttributes(&mut attrs, 3)? };
+        let attrs = attrs.expect("Failed to create MF attributes");
         unsafe {
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
