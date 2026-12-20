@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use windows::{
     Win32::Graphics::Direct3D11::*,
     Win32::Graphics::Dxgi::Common::*,
     Win32::Graphics::Dxgi::*,
+    Win32::Graphics::Gdi::*,
     Win32::Media::MediaFoundation::*,
     Win32::System::Com::*,
     Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_F9},
@@ -34,54 +36,271 @@ fn is_key_down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
+fn create_d3d_device(
+    adapter: Option<&IDXGIAdapter>,
+    driver_type: D3D_DRIVER_TYPE,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let levels = [
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+        D3D_FEATURE_LEVEL_9_3,
+    ];
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+
+    let res = unsafe {
+        match adapter {
+            Some(ad) => D3D11CreateDevice(
+                ad,
+                driver_type,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            ),
+            None => D3D11CreateDevice(
+                None,
+                driver_type,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            ),
+        }
+    };
+
+    if res.is_err() {
+        unsafe {
+            match adapter {
+                Some(ad) => D3D11CreateDevice(
+                    ad,
+                    driver_type,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )?,
+                None => D3D11CreateDevice(
+                    None,
+                    driver_type,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )?,
+            }
+        }
+    }
+
+    Ok((
+        device.expect("No D3D11 device"),
+        context.expect("No D3D11 context"),
+    ))
+}
+
+struct GdiCapturer {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    hbitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits_ptr: *mut c_void,
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+}
+
+impl GdiCapturer {
+    fn new(left: i32, top: i32, width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // صورة مستقيمة غير مقلوبة
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0, // BI_RGB
+                ..Default::default()
+            };
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let hbitmap = CreateDIBSection(
+                mem_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                HANDLE::default(),
+                0,
+            )?;
+            let old_obj = SelectObject(mem_dc, HGDIOBJ::from(hbitmap));
+            Ok(Self {
+                screen_dc,
+                mem_dc,
+                hbitmap,
+                old_obj,
+                bits_ptr,
+                left,
+                top,
+                width,
+                height,
+            })
+        }
+    }
+
+    fn capture_to_texture(&self, context: &ID3D11DeviceContext, tex: &ID3D11Texture2D) -> Result<()> {
+        unsafe {
+            BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                self.screen_dc,
+                self.left,
+                self.top,
+                SRCCOPY,
+            )?;
+            context.UpdateSubresource(tex, 0, None, self.bits_ptr, self.width * 4, 0);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GdiCapturer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(HGDIOBJ::from(self.hbitmap));
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(HWND::default(), self.screen_dc);
+        }
+    }
+}
+
+enum CaptureBackend {
+    Dxgi {
+        output1: IDXGIOutput1,
+        duplication: IDXGIOutputDuplication,
+    },
+    Gdi(GdiCapturer),
+}
+
 struct CaptureEngine {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    output1: IDXGIOutput1,
-    duplication: IDXGIOutputDuplication,
     device_manager: IMFDXGIDeviceManager,
+    backend: CaptureBackend,
+    adapter_name: String,
     width: u32,
     height: u32,
 }
 
 impl CaptureEngine {
     fn new() -> Result<Self> {
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
 
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
+        let mut selected: Option<(
+            ID3D11Device,
+            ID3D11DeviceContext,
+            IDXGIOutput1,
+            IDXGIOutputDuplication,
+            String,
+            u32,
+            u32,
+        )> = None;
+
+        let mut fallback_info: Option<(String, i32, i32, u32, u32)> = None;
+
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter1) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+            adapter_idx += 1;
+            let adapter_desc = unsafe { adapter1.GetDesc1()? };
+            let name = String::from_utf16_lossy(&adapter_desc.Description)
+                .trim_end_matches('\0')
+                .to_string();
+
+            let adapter_base: IDXGIAdapter = adapter1.cast()?;
+            let dev_pair = create_d3d_device(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN);
+
+            let mut out_idx = 0u32;
+            while let Ok(output) = unsafe { adapter1.EnumOutputs(out_idx) } {
+                out_idx += 1;
+                let desc = unsafe { output.GetDesc()? };
+                let left = desc.DesktopCoordinates.left;
+                let top = desc.DesktopCoordinates.top;
+                let width = (desc.DesktopCoordinates.right - left) as u32;
+                let height = (desc.DesktopCoordinates.bottom - top) as u32;
+
+                if fallback_info.is_none() && width > 0 && height > 0 {
+                    fallback_info = Some((name.clone(), left, top, width, height));
+                }
+
+                if let Ok((ref device, ref context)) = dev_pair {
+                    if let Ok(output1) = output.cast::<IDXGIOutput1>() {
+                        if let Ok(duplication) = unsafe { output1.DuplicateOutput(device) } {
+                            selected = Some((
+                                device.clone(),
+                                context.clone(),
+                                output1,
+                                duplication,
+                                name.clone(),
+                                width,
+                                height,
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            if selected.is_some() {
+                break;
+            }
         }
 
-        let device = device.expect("No D3D11 device");
-        let context = context.expect("No D3D11 context");
+        let (device, context, backend, adapter_name, width, height) =
+            if let Some((device, context, output1, duplication, name, width, height)) = selected {
+                (
+                    device,
+                    context,
+                    CaptureBackend::Dxgi {
+                        output1,
+                        duplication,
+                    },
+                    name,
+                    width,
+                    height,
+                )
+            } else {
+                // وضع التوافق التلقائي في حال عدم دعم DXGI Desktop Duplication
+                let (name, left, top, width, height) = fallback_info.unwrap_or_else(|| {
+                    ("Default Display".to_string(), 0, 0, 1920, 1080)
+                });
+                let (device, context) = create_d3d_device(None, D3D_DRIVER_TYPE_HARDWARE)
+                    .or_else(|_| create_d3d_device(None, D3D_DRIVER_TYPE_WARP))?;
+                let gdi = GdiCapturer::new(left, top, width, height)?;
+                (device, context, CaptureBackend::Gdi(gdi), name, width, height)
+            };
 
-        // ضروري لمنع التجميد أو الشاشة السوداء عند العمل مع Media Foundation
         let multithread: ID3D10Multithread = device.cast()?;
         unsafe {
             let _ = multithread.SetMultithreadProtected(true);
         }
-
-        let dxgi_device: IDXGIDevice = device.cast()?;
-        let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter()? };
-        let output: IDXGIOutput = unsafe { adapter.EnumOutputs(0)? };
-        let desc = unsafe { output.GetDesc()? };
-        let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
-        let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
-
-        let output1: IDXGIOutput1 = output.cast()?;
-        let duplication = unsafe { output1.DuplicateOutput(&device)? };
 
         let mut reset_token = 0u32;
         let mut device_manager: Option<IMFDXGIDeviceManager> = None;
@@ -92,17 +311,19 @@ impl CaptureEngine {
         Ok(Self {
             device,
             context,
-            output1,
-            duplication,
             device_manager,
+            backend,
+            adapter_name,
             width,
             height,
         })
     }
 
-    fn recreate_duplication(&mut self) -> Result<()> {
-        self.duplication = unsafe { self.output1.DuplicateOutput(&self.device)? };
-        Ok(())
+    fn mode_name(&self) -> &'static str {
+        match self.backend {
+            CaptureBackend::Dxgi { .. } => "DXGI GPU Zero-Copy (فائق الخفة)",
+            CaptureBackend::Gdi(_) => "GDI Compatibility + D3D11 (وضع التوافق)",
+        }
     }
 
     fn create_frame_texture(&self) -> Result<ID3D11Texture2D> {
@@ -127,7 +348,7 @@ impl CaptureEngine {
     }
 
     fn record(&mut self, output_path: &str, fps: u32) -> Result<()> {
-                let mut attrs: Option<IMFAttributes> = None;
+        let mut attrs: Option<IMFAttributes> = None;
         unsafe { MFCreateAttributes(&mut attrs, 3)? };
         let attrs = attrs.expect("Failed to create MF attributes");
         unsafe {
@@ -171,7 +392,7 @@ impl CaptureEngine {
 
         let start = Instant::now();
         let mut frame_index: i64 = 0;
-        let mut was_f9_down = true; // لتجاهل الضغطة التي بدأت التسجيل
+        let mut was_f9_down = true;
 
         println!("[REC] جاري التسجيل -> {} ({}x{} @ {}fps)", output_path, self.width, self.height, fps);
         println!("اضغط F9 لإيقاف وحفظ الفيديو...");
@@ -183,52 +404,72 @@ impl CaptureEngine {
             }
             was_f9_down = f9_down;
 
-            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource: Option<IDXGIResource> = None;
-            let acquire_res = unsafe {
-                self.duplication
-                    .AcquireNextFrame(5, &mut frame_info, &mut resource)
-            };
+            match &mut self.backend {
+                CaptureBackend::Dxgi {
+                    output1,
+                    duplication,
+                } => {
+                    let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    let mut resource: Option<IDXGIResource> = None;
+                    let acquire_res = unsafe {
+                        duplication.AcquireNextFrame(5, &mut frame_info, &mut resource)
+                    };
 
-            match acquire_res {
-                Ok(()) => {
-                    if let Some(res) = resource {
-                        if frame_info.LastPresentTime != 0 || !has_valid_frame {
-                            let tex: ID3D11Texture2D = res.cast()?;
-                            unsafe { self.context.CopyResource(&frame_tex, &tex) };
-                            if frame_info.LastPresentTime != 0 {
-                                has_valid_frame = true;
+                    match acquire_res {
+                        Ok(()) => {
+                            if let Some(res) = resource {
+                                if frame_info.LastPresentTime != 0 || !has_valid_frame {
+                                    let tex: ID3D11Texture2D = res.cast()?;
+                                    unsafe { self.context.CopyResource(&frame_tex, &tex) };
+                                    if frame_info.LastPresentTime != 0 {
+                                        has_valid_frame = true;
+                                    }
+                                }
+                            }
+                            unsafe {
+                                let _ = duplication.ReleaseFrame();
                             }
                         }
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+                        Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                            thread::sleep(Duration::from_millis(50));
+                            if let Ok(new_dup) = unsafe { output1.DuplicateOutput(&self.device) } {
+                                *duplication = new_dup;
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    unsafe {
-                        let _ = self.duplication.ReleaseFrame();
+
+                    if !has_valid_frame {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
                     }
                 }
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    // لم تتغير الشاشة: نستخدم آخر فريم حقيقي محفوظ
+                CaptureBackend::Gdi(gdi) => {
+                    let target_time = frame_interval * (frame_index as u32);
+                    let elapsed = start.elapsed();
+                    if elapsed < target_time {
+                        let wait = target_time - elapsed;
+                        if wait > Duration::from_millis(2) {
+                            thread::sleep(wait - Duration::from_millis(1));
+                        }
+                        continue;
+                    }
+                    gdi.capture_to_texture(&self.context, &frame_tex)?;
                 }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    thread::sleep(Duration::from_millis(50));
-                    let _ = self.recreate_duplication();
+            }
+
+            if matches!(self.backend, CaptureBackend::Dxgi { .. }) {
+                let target_time = frame_interval * (frame_index as u32);
+                let elapsed = start.elapsed();
+                if elapsed < target_time {
+                    let wait = target_time - elapsed;
+                    if wait > Duration::from_millis(2) {
+                        thread::sleep(wait - Duration::from_millis(1));
+                    }
                     continue;
                 }
-                Err(e) => return Err(e),
-            }
-
-            if !has_valid_frame {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-
-            let target_time = frame_interval * (frame_index as u32);
-            let elapsed = start.elapsed();
-            if elapsed < target_time {
-                let wait = target_time - elapsed;
-                if wait > Duration::from_millis(2) {
-                    thread::sleep(wait - Duration::from_millis(1));
-                }
-                continue;
             }
 
             let surface_unk: IUnknown = frame_tex.cast()?;
@@ -270,7 +511,9 @@ fn run() -> Result<()> {
     let mut engine = CaptureEngine::new()?;
     println!("=========================================");
     println!("  LiteCam (Rust GPU Screen Recorder)");
-    println!("  الدقة المكتشفة: {}x{}", engine.width, engine.height);
+    println!("  الكرت: {}", engine.adapter_name);
+    println!("  الوضع: {}", engine.mode_name());
+    println!("  الدقة: {}x{}", engine.width, engine.height);
     println!("  اضغط F9 لبدء/إيقاف التصوير");
     println!("  اضغط ESC للخروج");
     println!("=========================================");
@@ -281,7 +524,6 @@ fn run() -> Result<()> {
         if f9_down && !was_f9_down {
             let filename = next_output_filename();
             engine.record(&filename, 60)?;
-            // انتظر رفع الإصبع عن F9
             while is_key_down(VK_F9.0 as i32) {
                 thread::sleep(Duration::from_millis(20));
             }
