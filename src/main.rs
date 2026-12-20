@@ -1,0 +1,309 @@
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::{
+    core::{IUnknown, Interface, Result, HSTRING},
+    Win32::Foundation::*,
+    Win32::Graphics::Direct3D::*,
+    Win32::Graphics::Direct3D10::ID3D10Multithread,
+    Win32::Graphics::Direct3D11::*,
+    Win32::Graphics::Dxgi::Common::*,
+    Win32::Graphics::Dxgi::*,
+    Win32::Media::MediaFoundation::*,
+    Win32::System::Com::*,
+    Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_F9},
+};
+
+#[inline]
+fn pack_u32_pair(high: u32, low: u32) -> u64 {
+    ((high as u64) << 32) | (low as u64)
+}
+
+fn next_output_filename() -> String {
+    let mut i = 1;
+    loop {
+        let name = format!("litecam_{}.mp4", i);
+        if !Path::new(&name).exists() {
+            return name;
+        }
+        i += 1;
+    }
+}
+
+fn is_key_down(vk: i32) -> bool {
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+struct CaptureEngine {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    output1: IDXGIOutput1,
+    duplication: IDXGIOutputDuplication,
+    device_manager: IMFDXGIDeviceManager,
+    width: u32,
+    height: u32,
+}
+
+impl CaptureEngine {
+    fn new() -> Result<Self> {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+
+        let device = device.expect("No D3D11 device");
+        let context = context.expect("No D3D11 context");
+
+        // ضروري لمنع التجميد أو الشاشة السوداء عند العمل مع Media Foundation
+        let multithread: ID3D10Multithread = device.cast()?;
+        unsafe {
+            let _ = multithread.SetMultithreadProtected(true);
+        }
+
+        let dxgi_device: IDXGIDevice = device.cast()?;
+        let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter()? };
+        let output: IDXGIOutput = unsafe { adapter.EnumOutputs(0)? };
+        let desc = unsafe { output.GetDesc()? };
+        let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
+        let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
+
+        let output1: IDXGIOutput1 = output.cast()?;
+        let duplication = unsafe { output1.DuplicateOutput(&device)? };
+
+        let mut reset_token = 0u32;
+        let mut device_manager: Option<IMFDXGIDeviceManager> = None;
+        unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut device_manager)? };
+        let device_manager = device_manager.expect("No DXGI device manager");
+        unsafe { device_manager.ResetDevice(&device, reset_token)? };
+
+        Ok(Self {
+            device,
+            context,
+            output1,
+            duplication,
+            device_manager,
+            width,
+            height,
+        })
+    }
+
+    fn recreate_duplication(&mut self) -> Result<()> {
+        self.duplication = unsafe { self.output1.DuplicateOutput(&self.device)? };
+        Ok(())
+    }
+
+    fn create_frame_texture(&self) -> Result<ID3D11Texture2D> {
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: self.width,
+            Height: self.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe { self.device.CreateTexture2D(&tex_desc, None, Some(&mut tex))? };
+        Ok(tex.expect("Failed to create frame texture"))
+    }
+
+    fn record(&mut self, output_path: &str, fps: u32) -> Result<()> {
+        let attrs = unsafe { MFCreateAttributes(3)? };
+        unsafe {
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &self.device_manager)?;
+        }
+
+        let out_hstring = HSTRING::from(output_path);
+        let sink_writer = unsafe { MFCreateSinkWriterFromURL(&out_hstring, None, &attrs)? };
+
+        let out_type = unsafe { MFCreateMediaType()? };
+        unsafe {
+            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out_type.SetUINT32(&MF_MT_AVG_BITRATE, 12_000_000)?;
+            out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(self.width, self.height))?;
+            out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
+            out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
+        }
+        let stream_index = unsafe { sink_writer.AddStream(&out_type)? };
+
+        let in_type = unsafe { MFCreateMediaType()? };
+        unsafe {
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_ARGB32)?;
+            in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(self.width, self.height))?;
+            in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
+            in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
+            in_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+            sink_writer.SetInputMediaType(stream_index, &in_type, None)?;
+            sink_writer.BeginWriting()?;
+        }
+
+        let frame_tex = self.create_frame_texture()?;
+        let mut has_valid_frame = false;
+        let frame_duration_100ns = 10_000_000i64 / fps as i64;
+        let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+
+        let start = Instant::now();
+        let mut frame_index: i64 = 0;
+        let mut was_f9_down = true; // لتجاهل الضغطة التي بدأت التسجيل
+
+        println!("[REC] جاري التسجيل -> {} ({}x{} @ {}fps)", output_path, self.width, self.height, fps);
+        println!("اضغط F9 لإيقاف وحفظ الفيديو...");
+
+        loop {
+            let f9_down = is_key_down(VK_F9.0 as i32);
+            if f9_down && !was_f9_down {
+                break;
+            }
+            was_f9_down = f9_down;
+
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            let acquire_res = unsafe {
+                self.duplication
+                    .AcquireNextFrame(5, &mut frame_info, &mut resource)
+            };
+
+            match acquire_res {
+                Ok(()) => {
+                    if let Some(res) = resource {
+                        if frame_info.LastPresentTime != 0 || !has_valid_frame {
+                            let tex: ID3D11Texture2D = res.cast()?;
+                            unsafe { self.context.CopyResource(&frame_tex, &tex) };
+                            if frame_info.LastPresentTime != 0 {
+                                has_valid_frame = true;
+                            }
+                        }
+                    }
+                    unsafe {
+                        let _ = self.duplication.ReleaseFrame();
+                    }
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    // لم تتغير الشاشة: نستخدم آخر فريم حقيقي محفوظ
+                }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    thread::sleep(Duration::from_millis(50));
+                    let _ = self.recreate_duplication();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+
+            if !has_valid_frame {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+
+            let target_time = frame_interval * (frame_index as u32);
+            let elapsed = start.elapsed();
+            if elapsed < target_time {
+                let wait = target_time - elapsed;
+                if wait > Duration::from_millis(2) {
+                    thread::sleep(wait - Duration::from_millis(1));
+                }
+                continue;
+            }
+
+            let surface_unk: IUnknown = frame_tex.cast()?;
+            let buffer = unsafe {
+                MFCreateDXGISurfaceBuffer(
+                    &ID3D11Texture2D::IID,
+                    &surface_unk,
+                    0,
+                    false,
+                )?
+            };
+            let buf2d: IMF2DBuffer = buffer.cast()?;
+            let len = unsafe { buf2d.GetContiguousLength()? };
+            unsafe { buffer.SetCurrentLength(len)? };
+
+            let sample = unsafe { MFCreateSample()? };
+            unsafe {
+                sample.AddBuffer(&buffer)?;
+                sample.SetSampleTime(frame_index * frame_duration_100ns)?;
+                sample.SetSampleDuration(frame_duration_100ns)?;
+                sink_writer.WriteSample(stream_index, &sample)?;
+            }
+
+            frame_index += 1;
+        }
+
+        unsafe { sink_writer.Finalize()? };
+        println!("[OK] تم الحفظ بنجاح: {} ({} فريم)\n", output_path, frame_index);
+        Ok(())
+    }
+}
+
+fn run() -> Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+    }
+
+    let mut engine = CaptureEngine::new()?;
+    println!("=========================================");
+    println!("  LiteCam (Rust GPU Screen Recorder)");
+    println!("  الدقة المكتشفة: {}x{}", engine.width, engine.height);
+    println!("  اضغط F9 لبدء/إيقاف التصوير");
+    println!("  اضغط ESC للخروج");
+    println!("=========================================");
+
+    let mut was_f9_down = false;
+    loop {
+        let f9_down = is_key_down(VK_F9.0 as i32);
+        if f9_down && !was_f9_down {
+            let filename = next_output_filename();
+            engine.record(&filename, 60)?;
+            // انتظر رفع الإصبع عن F9
+            while is_key_down(VK_F9.0 as i32) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        was_f9_down = f9_down;
+
+        if is_key_down(VK_ESCAPE.0 as i32) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    unsafe {
+        let _ = MFShutdown();
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("حدث خطأ: {:?}", e);
+        println!("اضغط Enter للخروج...");
+        let mut s = String::new();
+        let _ = std::io::stdin().read_line(&mut s);
+    }
+}
